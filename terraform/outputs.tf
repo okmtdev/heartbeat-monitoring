@@ -1,14 +1,21 @@
-output "external_ip" {
-  description = "External IP address of the Compute Engine instance"
-  value       = google_compute_address.app.address
+output "dashboard_url" {
+  description = "ダッシュボードの URL"
+  value       = local.dashboard_url
 }
 
-output "instance_name" {
-  description = "Name of the Compute Engine instance"
-  value       = google_compute_instance.app.name
+output "iot_endpoint" {
+  description = "デバイスが接続する MQTT のエンドポイント（ポート 8883）"
+  value       = data.aws_iot_endpoint.data.endpoint_address
 }
 
-output "ssh_command" {
-  description = "SSH command to connect to the instance"
-  value       = "ssh ${var.deploy_user}@${google_compute_address.app.address}"
+output "device_script_env" {
+  description = "scripts/device.sh が使う値"
+  value       = <<-EOT
+    REGION=${var.region}
+    IOT_ENDPOINT=${data.aws_iot_endpoint.data.endpoint_address}
+    IOT_POLICY=${aws_iot_policy.device.name}
+    DEVICES_TABLE=${aws_dynamodb_table.devices.name}
+    DEFAULT_INTERVAL_SEC=${var.default_interval_sec}
+    DEFAULT_MISS_COUNT=${var.default_miss_count}
+  EOT
 }

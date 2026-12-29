@@ -1,0 +1,4 @@
+boto3>=1.40
+moto[dynamodb,ssm]>=5.1
+pytest>=8
+ruff>=0.12

@@ -1,395 +1,315 @@
-# Slack News Bot
+# heartbeat-monitoring
 
-特定のキーワードに関する最新ニュースをRSSフィードから取得し、Gemini APIで要約してSlackに自動投稿するWebサービスです。
+IoTデバイスが動いているかを見張り、応答がなくなったらSlackやWebhookに知らせるサービスです。自分のAWSアカウントに、Terraformで一度にデプロイできます。
 
-## 機能
+![タイル表示のダッシュボード](docs/tiles.png)
 
-- 複数のニュースBotを管理（作成・編集・削除）
-- RSSフィード（複数）からキーワードに一致する記事を自動収集
-- Gemini API（`gemini-1.5-flash` 等）を使って日本語要約を生成
-- Slack Incoming Webhookで指定チャンネルに自動投稿
-- 曜日 × 時刻で柔軟なスケジュール設定（複数パターン可）
-- 手動実行ボタン
-- 実行ログの閲覧
+- デバイスは、決まった間隔でMQTTのメッセージ（heartbeat）を送るだけです。届かなくなると異常として扱います
+- 送信間隔はデバイスごとに30秒から7日まで選べます。つなぎっぱなしの機器にも、1時間に1回だけ起きる電池駆動の機器にも使えます
+- 使った分だけの料金で動きます。100台が1時間ごとに送る場合、AWSの料金は月0.5ドルほどです
 
-## アーキテクチャ
+> [!NOTE]
+> 開発時の確認は、AWSを模したサーバー（moto）と手元のMQTTブローカーで行っています。実際のAWSアカウントへのデプロイと、ESP32の実機での動作は未確認です。うまくいかない点があればIssueで教えてください。
 
+## できること
+
+| | |
+|---|---|
+| **異常の検知** | 「2回続けて届かなければ異常」のように、デバイスごとに条件を決められます。MQTTの接続が切れたことを条件に加えると、つなぎっぱなしの機器の異常に数分で気づけます |
+| **通知** | SlackとWebhook。異常と復旧を知らせ、停止が続けば6時間ごとにもう一度知らせます。同時に起きた異常は1通にまとめます |
+| **値の警告** | heartbeatに電池残量などを添えると、しきい値を外れたときに知らせます |
+| **ダッシュボード** | 一覧しやすいタイル表示と、24時間の波形が並ぶ記録表示を切り替えられます。稼働率（24時間・7日・30日）と履歴も見られます |
+| **遠隔での設定変更** | 送信間隔を画面で変えると、次に接続したときにデバイスへ伝わります |
+| **監視の一時停止** | メンテナンス中の通知を止められます。時間を決めておけば自動で再開します |
+| **毎朝のまとめ** | 全体の状態と、過去24時間に起きた停止の数をSlackに送ります |
+| **監視そのものの監視** | 監視の仕組みが止まったときは、Slackとは別の経路（メール）で知らせます |
+
+![記録表示のダッシュボード](docs/record.png)
+
+## 仕組み
+
+```mermaid
+flowchart LR
+  device[デバイス] -- MQTT --> iot[AWS IoT Core]
+  iot --> ingest[Lambda<br>受信]
+  ingest --> db[(DynamoDB<br>状態と履歴)]
+  timer[EventBridge<br>毎分] --> sweeper[Lambda<br>届かないデバイスを探す]
+  sweeper --> db
+  db -- 履歴の追加 --> notifier[Lambda<br>通知]
+  notifier --> slack[Slack / Webhook]
+  browser[ブラウザ] --> cf[CloudFront]
+  cf --> files[S3<br>画面]
+  cf --> api[API Gateway<br>+ Lambda]
+  api --> db
+  api -. 送信間隔の変更 .-> iot
 ```
-お名前.com ドメイン
-    │
-    ▼ (A レコード)
-Compute Engine (e2-micro)
-    ├── Nginx（リバースプロキシ + SSL）
-    ├── Backend (FastAPI + APScheduler) :8000
-    │       └── /app/data/*.yaml  (YAML ファイルDB)
-    └── Frontend (React + Vite → Nginx) :3000
-```
 
----
+常に動いているサーバーはありません。Lambdaは追加のライブラリを使わず、画面もビルドが要らないため、デプロイに必要なのはTerraformだけです。
 
-## ローカル開発
+## はじめかた
 
-### 方法 A: Docker Compose（推奨・最も手軽）
+### 1. 用意するもの
 
-**前提:** Docker / Docker Compose がインストール済みであること
+- AWSアカウントと、リソースを作れる権限のある認証情報
+- [Terraform](https://developer.hashicorp.com/terraform/install) 1.9以上
+- [AWS CLI](https://aws.amazon.com/cli/)（デバイスの登録に使います）
+- Slackに通知する場合は、[Incoming Webhook](https://api.slack.com/messaging/webhooks)のURL
+
+AWS CLIでログインできているかを確かめます。
 
 ```bash
-git clone https://github.com/your-org/my_slack_news.git
-cd my_slack_news
-
-# 環境変数ファイルを作成（任意。認証不要ならそのままでOK）
-cp .env.example .env
-
-# データ保存先ディレクトリを作成
-mkdir -p data
-
-# ビルド & 起動
-docker compose up --build
+aws sts get-caller-identity
 ```
 
-ブラウザで **http://localhost:3000** を開くとUIが表示されます。
-
-> API ドキュメント: http://localhost:8000/docs
-
-停止するには `Ctrl+C` → `docker compose down`
-
----
-
-### 方法 B: ネイティブ実行（ホットリロードあり・UI開発向け）
-
-**前提:** Python 3.12+ / Node.js 20+ がインストール済みであること
-
-#### ① バックエンドを起動
+### 2. 設定を書く
 
 ```bash
-cd backend
-
-# 仮想環境を作成して依存関係をインストール
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-pip install -r requirements.txt
-
-# データ保存先ディレクトリを作成
-mkdir -p data
-
-# 起動（:8000 でリッスン）
-DATA_DIR=./data uvicorn app.main:app --reload
+git clone https://github.com/okmtdev/heartbeat-monitoring.git
 ```
-
-#### ② フロントエンドを起動（別ターミナル）
 
 ```bash
-cd frontend
-
-npm install
-npm run dev
+cd heartbeat-monitoring && cp terraform/terraform.tfvars.example terraform/terraform.tfvars
 ```
 
-ブラウザで **http://localhost:5173** を開くとUIが表示されます（Viteが `/api` リクエストをバックエンドにプロキシします）。
+`terraform/terraform.tfvars`を開き、ログインする人のメールアドレスとSlackのURLを書き換えます。
 
-> バックエンドのみ確認: http://localhost:8000/docs（Swagger UI）
-
----
-
-### ローカル確認のポイント
-
-| 操作 | 確認内容 |
-|------|---------|
-| `+新規作成` ボタン | Bot 作成フォームが開く |
-| Bot を保存 | 一覧に表示され、スケジューラーに登録される |
-| `今すぐ実行` | RSSを取得 → Gemini 要約 → Slack 投稿（API キーと Webhook URL が必要）|
-| `実行ログ` タブ | 実行履歴が表示される |
-| `/health` エンドポイント | `{"status":"ok","scheduler_running":true,...}` が返る |
-
----
-
-## Slack Bot のセットアップ
-
-1. [Slack API](https://api.slack.com/apps) で新しいアプリを作成
-2. **Incoming Webhooks** を有効化
-3. 投稿先チャンネルに Webhook URL を追加
-4. 生成された `https://hooks.slack.com/services/...` をコピー
-5. Bot 作成画面の「Slack Incoming Webhook URL」に貼り付け
-
-> 複数チャンネルに投稿したい場合は、チャンネルごとに Webhook URL を作成し、それぞれ別の Bot として登録してください。
-
-## Gemini API キーの取得
-
-1. [Google AI Studio](https://aistudio.google.com/app/apikey) で API キーを発行
-2. Bot 作成画面の「Gemini API キー」欄に入力
-
----
-
-## インフラ構築手順（Terraform + GCP）
-
-### 前提
-
-- [Terraform](https://developer.hashicorp.com/terraform/install) >= 1.5
-- [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) インストール済み
-- GCP プロジェクト作成済み
-
-### 1. GCP 認証
+### 3. デプロイする
 
 ```bash
-gcloud auth application-default login
-gcloud config set project YOUR_PROJECT_ID
+terraform -chdir=terraform init
 ```
-
-### 2. Compute Engine API を有効化
 
 ```bash
-gcloud services enable compute.googleapis.com
+terraform -chdir=terraform apply
 ```
 
-### 3. SSH キーペアを生成
+CloudFrontの作成があるため、数分かかります。終わると`dashboard_url`が表示されます。
+
+メールが2通届きます。
+
+- **仮パスワード**: `dashboard_url`を開いてログインし、新しいパスワードを決めます
+- **AWS Notificationsの確認**: `alarm_email`を設定した場合に届きます。「Confirm subscription」を押すまで、監視が止まったときのメールは届きません
+
+### 4. デバイスを登録する
 
 ```bash
-ssh-keygen -t ed25519 -C "deploy" -f ~/.ssh/slack_news_deploy
-# 公開鍵を確認
-cat ~/.ssh/slack_news_deploy.pub
+./scripts/device.sh add greenhouse-01 --interval 3600 --name "第1ハウス 温湿度計" --place 農場
 ```
 
-### 4. Terraform 変数ファイルを作成
+証明書と秘密鍵が`devices/greenhouse-01/`にできます。このフォルダの中身をデバイスに入れてください。秘密鍵は再発行できず、コミットもされません。
+
+### 5. heartbeatを送る
+
+まず手元のPCをデバイスに見立てて試せます。
 
 ```bash
-cd terraform
+pip install paho-mqtt
 ```
-
-`terraform.tfvars` を新規作成:
-
-```hcl
-project_id     = "your-gcp-project-id"
-region         = "asia-northeast1"
-zone           = "asia-northeast1-a"
-ssh_public_key = "ssh-ed25519 AAAA..."  # ↑ cat で確認した公開鍵の全内容
-deploy_user    = "deploy"
-```
-
-### 5. インフラを構築
 
 ```bash
-terraform init
-terraform plan    # 差分確認
-terraform apply   # 実行（yes で確定）
+python examples/python/heartbeat.py devices/greenhouse-01
 ```
 
-出力から **External IP** をメモします:
+ダッシュボードのタイルが「未接続」から「たった今」に変われば成功です。止めたまま待つと、異常の通知が届きます（早く試すには、登録のときに`--interval 60`を付けます）。
 
-```
-Outputs:
-external_ip = "34.x.x.x"
-ssh_command  = "ssh deploy@34.x.x.x"
-```
+デバイス用のサンプルは2つあります。
 
-> e2-micro は GCP 無料枠（1インスタンス/リージョン）に含まれます。
+- [`examples/python`](examples/python/heartbeat.py): Raspberry PiなどのLinux機器
+- [`examples/esp32`](examples/esp32/heartbeat/heartbeat.ino): 送るときだけ起きるESP32（Arduino）
 
-### 6. ドメイン設定（お名前.com）
-
-1. お名前.com DNS 設定 → Aレコード追加
-   - ホスト名: `@`（または `www`）
-   - VALUE: `34.x.x.x`（Terraform の出力値）
-2. DNS 伝播を待つ（最大数時間）
-
-### 7. サーバー初期設定
-
-インスタンスが起動するまで数分待ってから SSH でログイン:
+登録したデバイスの一覧と削除にも、同じスクリプトを使います。
 
 ```bash
-ssh deploy@34.x.x.x
+./scripts/device.sh list
 ```
-
-Nginx 設定を配置:
 
 ```bash
-# リポジトリをサーバーにクローン
-git clone https://github.com/your-org/my_slack_news.git /tmp/repo
-
-# Nginx 設定をコピー
-sudo cp /tmp/repo/nginx/nginx.conf /etc/nginx/nginx.conf
-sudo nginx -t && sudo systemctl enable nginx && sudo systemctl restart nginx
-
-# アプリ用ディレクトリ準備
-sudo mkdir -p /app/data
-sudo chown deploy:deploy /app
-mkdir -p /app/data
-
-# 環境変数ファイルを作成
-cp /tmp/repo/.env.example /app/.env
-nano /app/.env   # ADMIN_USERNAME / ADMIN_PASSWORD を設定（任意）
-
-# リポジトリのクリーンアップ
-rm -rf /tmp/repo
+./scripts/device.sh remove greenhouse-01
 ```
 
-### 8. SSL 証明書の取得（Let's Encrypt）
+## デバイス側の決まりごと
+
+MQTTで接続できれば、どの言語や機器でも使えます。
+
+| 項目 | 内容 |
+|---|---|
+| 接続先 | `config.json`の`endpoint`、ポート8883（TLS、証明書による認証） |
+| クライアントID | デバイスID。ほかの名前では接続を断られます |
+| 送信先 | `heartbeat/<デバイスID>` |
+| 内容 | 自由です。空でも構いません。JSONの数値や短い文字列は、合わせて256バイトまでダッシュボードに表示されます |
+| 送信間隔の指示 | `heartbeat/<デバイスID>/config`を購読すると、変更があったときに`{"interval_sec": 3600}`が届きます。使わなくても構いません |
+
+時刻はAWSが受け取ったときのものを使うため、デバイスの時計は合っていなくても構いません。
+
+### 異常とみなすまでの時間
+
+```
+送信間隔 × 届かない回数 + 余裕（送信間隔の1/5。30秒〜10分の範囲）
+```
+
+確認は毎分行うため、気づくまでにさらに最長1分ほどかかります。
+
+| 送信間隔 | 2回届かなければ異常とする場合 |
+|---|---|
+| 1分 | 約3.5分 |
+| 5分 | 約12分 |
+| 1時間 | 約2時間11分 |
+| 1日 | 約2日と11分 |
+
+つなぎっぱなしの機器では、画面の「MQTT接続が切れたとき」を設定すると、接続が切れてから指定した時間で気づけます。電源が突然切れた場合、AWS IoTが切断と判断するまでに、デバイスが指定したkeepaliveの1.5倍の時間がかかります。
+
+## 携帯回線で使うときの通信量
+
+1回の送信で最も多いのは、データではなくTLSの接続にかかる通信です。手元で計測した値から計算すると、次のようになります。
+
+| 使い方 | 1か月の通信量 |
+|---|---|
+| 1時間ごとに接続して送る | 約5〜8MB |
+| 1日1回 接続して送る | 約0.2〜0.4MB |
+| 5分ごとに接続し直して送る | 約62〜98MB |
+| 接続を保って5分ごとに送る | 約3MB |
+| 接続を保って1分ごとに送る | 約12MB |
+
+送信が20分に1回より少なければ送るときだけ接続し、多ければ接続を保つ方が通信量を抑えられます。Pythonのサンプルは自動で切り替えます。画面で送信間隔を選ぶと、通信量の目安も表示されます。
+
+IoT向けのSIMには、[1NCE](https://www.1nce.com/ja-jp/softbank-iot-sim-card)（10年間・500MBで2,000円の前払い）や[SORACOM](https://soracom.jp/store/13380/)があります。1時間ごとの送信なら、1NCEの500MBで5年から8年ほど使える計算です。料金は2026年12月に調べたものなので、契約の前に確かめてください。
+
+<details>
+<summary>計算に使った値</summary>
+
+TCP/IPのヘッダーを含めて、手元のMQTTブローカーとの通信を計測しました。
+
+- 接続から切断まで1回: 約6.5KB（TLS 1.2、マイコンに近い設定）〜約10.4KB（Python）。AWSの証明書の大きさなどの違いを見込み、計算では7.2〜11.3KBを使っています
+- 接続を保ったままの送信1回: 261バイト
+
+基地局とのやり取りや、電波が悪いときの再送は含みません。
+
+</details>
+
+## 設定
+
+`terraform/terraform.tfvars`に書きます。変えたら`terraform apply`をもう一度実行してください。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `dashboard_users` | `[]` | ダッシュボードにログインする人のメールアドレス |
+| `require_mfa` | `false` | ログインに認証アプリを必須にする |
+| `slack_webhook_url` | なし | SlackのIncoming WebhookのURL |
+| `webhook_url` | なし | JSONを送る先のURL |
+| `webhook_secret` | なし | Webhookの署名に使う文字列 |
+| `remind_after_hours` | `6` | 停止が続くとき、何時間ごとに再び知らせるか。`0`で再通知なし |
+| `daily_summary_time` | `"9:00"` | 毎日のまとめを送る時刻。空で送らない |
+| `timezone` | `"Asia/Tokyo"` | 上の時刻のタイムゾーン |
+| `alarm_email` | なし | 監視の仕組みが止まったときの連絡先 |
+| `default_interval_sec` | `3600` | 送信間隔の既定値（秒） |
+| `default_miss_count` | `2` | 何回届かなければ異常とみなすかの既定値 |
+| `event_retention_days` | `90` | 履歴を残す日数（31以上） |
+| `region` | `"ap-northeast-1"` | デプロイ先のリージョン |
+| `name` | `"heartbeat"` | リソース名の先頭に付ける文字列 |
+
+送信間隔や異常の条件は、登録した後に画面からデバイスごとに変えられます。
+
+### Webhookで届く内容
+
+```json
+{
+  "version": 1,
+  "dashboard_url": "https://xxxx.cloudfront.net",
+  "events": [
+    {
+      "id": "greenhouse-03/1798540000000#down",
+      "type": "down",
+      "device_id": "greenhouse-03",
+      "name": "第3ハウス 温湿度計",
+      "place": "農場",
+      "at": "2026-12-29T10:26:40Z",
+      "down_since": "2026-12-29T09:13:20Z",
+      "last_seen": "2026-12-29T08:13:20Z",
+      "reason": "no_heartbeat",
+      "detail": null
+    }
+  ]
+}
+```
+
+- `type`: `down`（応答なし）、`still_down`（停止が続いている）、`recovered`（復旧）、`value_alert`（値の警告）
+- `reason`: `no_heartbeat`（heartbeatが届かない）、`disconnected`（MQTTの接続が切れた）
+- 2xx以外を返すと再試行します。同じ通知が2回届くことがあるため、`id`で重複を除いてください
+
+`webhook_secret`を設定すると、送信元を確かめるためのヘッダーが付きます。
+
+```python
+expected = hmac.new(secret, timestamp + b"." + body, hashlib.sha256).hexdigest()
+hmac.compare_digest(f"sha256={expected}", headers["X-Heartbeat-Signature"])
+# timestamp は X-Heartbeat-Timestamp の値。古すぎるものは拒否すると、使い回しを防げる
+```
+
+## AWSの料金の目安
+
+東京リージョンの定価から計算した概算です。無料枠と、ダッシュボードを開いている間の通信は含みません。
+
+| 台数と送信間隔 | 1か月 |
+|---|---|
+| 10台、1時間ごと | 約0.1ドル |
+| 100台、1時間ごと | 約0.5ドル |
+| 1,000台、1時間ごと | 約5ドル |
+| 100台、5分ごと（接続を保つ） | 約3ドル |
+| 100台、1分ごと（接続を保つ） | 約12ドル |
+
+`alarm_email`を設定するとCloudWatchのアラームが7個できます。アカウント全体で10個までは無料で、超えた分は1個あたり月0.1ドルです。
+
+## セキュリティ
+
+- デバイスごとに別の証明書を発行します。1台の秘密鍵が漏れても、ほかのデバイスになりすますことはできません
+- ダッシュボードに自分で利用登録することはできません。`dashboard_users`に書いた人だけが使えます
+- ログインした人は全員、すべてのデバイスの設定を変えられます。閲覧だけの権限はありません
+- **Terraformの状態ファイル（`terraform.tfstate`）には、SlackのURLなどがそのまま入ります。** 共有するときは、暗号化したS3バックエンドなど、見られる人を限った場所に置いてください
+
+## 削除する
+
+先に、登録したデバイスを`./scripts/device.sh remove`ですべて削除します。デバイスの証明書はTerraformの管理外にあり、残っているとポリシーを削除できません。
 
 ```bash
-sudo certbot --nginx -d your-domain.com -d www.your-domain.com
+terraform -chdir=terraform destroy
 ```
 
-取得後、`/etc/nginx/nginx.conf` の HTTPS ブロックのコメントを外して `your-domain.com` を書き換え:
+履歴を含め、すべてのデータが消えます。
+
+## 知っておいてほしいこと
+
+- トピック名が固定のため、同じアカウントの同じリージョンに2つはデプロイできません
+- 毎分、全デバイスの行を読みます。数千台までを想定していて、それより多い場合は設計の見直しが必要です
+- AWSのリージョン全体が止まると、この監視も止まります。そのことを知らせる仕組みは、AWSの外には用意していません
+- 画面と通知は日本語だけです
+
+## 開発
+
+AWSがなくても、架空のデータでダッシュボードを動かせます。
 
 ```bash
-sudo nano /etc/nginx/nginx.conf   # HTTPS ブロックのコメントを外してドメインを設定
-sudo nginx -t && sudo systemctl reload nginx
+pip install -r backend/requirements-dev.txt
 ```
-
----
-
-## GitHub Actions CD 設定
-
-### 1. GHCR への書き込み権限を有効化
-
-リポジトリ **Settings → Actions → General → Workflow permissions**
-→ **Read and write permissions** を選択して保存
-
-### 2. Secrets を登録
-
-リポジトリ **Settings → Secrets and variables → Actions → New repository secret**:
-
-| Secret 名         | 値                                         |
-|------------------|---------------------------------------------|
-| `DEPLOY_HOST`    | Compute Engine の外部 IP またはドメイン名   |
-| `DEPLOY_USER`    | SSH ユーザー名（例: `deploy`）              |
-| `DEPLOY_SSH_KEY` | 秘密鍵の全内容（`~/.ssh/slack_news_deploy`）|
-
-> `GITHUB_TOKEN` は GitHub が自動で提供するため設定不要です。
-
-### 3. デプロイフロー確認
-
-```
-git push origin main
-    │
-    ▼ GitHub Actions (.github/workflows/deploy.yml)
-    ├── Docker イメージ (backend / frontend) をビルド
-    ├── ghcr.io に Push（タグ: git SHA + latest）
-    └── SSH でサーバーに接続
-            ├── docker compose pull（最新イメージを取得）
-            ├── docker compose up -d（再起動）
-            └── /health でヘルスチェック
-```
-
----
-
-## リリース手順
 
 ```bash
-# 1. 機能ブランチを作成
-git checkout -b feature/your-feature
-
-# 2. 実装・修正
-
-# 3. ローカルで動作確認
-docker compose up --build
-# または
-cd backend && uvicorn app.main:app --reload &
-cd frontend && npm run dev
-
-# 4. コミット & プッシュ
-git add .
-git commit -m "feat: add your feature"
-git push origin feature/your-feature
-
-# 5. GitHub で Pull Request を作成 → main にマージ
-#    → GitHub Actions が自動でビルド & デプロイ
-
-# 6. 本番確認
-curl https://your-domain.com/health
-# → {"status":"ok","scheduler_running":true,...}
+python dev/local.py
 ```
 
-### ロールバック手順
+`http://localhost:8080`を開きます。本番と同じLambdaのコードが、メモリ上のDynamoDBにつながって動きます。
 
-デプロイ後に問題が発生した場合:
+テスト:
 
 ```bash
-# サーバーにSSHでログイン
-ssh deploy@your-domain.com
-
-cd /app
-
-# 一つ前のイメージタグを指定して起動
-IMAGE_TAG=<前のgit-SHA> docker compose up -d
+(cd backend && pytest) && (cd dashboard && node --test)
 ```
 
----
+| フォルダ | 内容 |
+|---|---|
+| `backend/` | Lambda（Python）。判定のルールは`heartbeat/model.py`にまとまっています |
+| `dashboard/` | 画面（HTMLとJavaScript、ビルド不要） |
+| `terraform/` | AWSの構成 |
+| `scripts/` | デバイスの登録 |
+| `examples/` | デバイス側のサンプル |
 
-## 設定項目（Bot）
+## ライセンス
 
-| 項目                 | 説明                                               |
-|---------------------|---------------------------------------------------|
-| Bot 名               | 任意の名前                                         |
-| キーワード            | 記事のタイトル・本文でフィルタリングする単語（複数可）|
-| RSSフィード           | ニュースソースの RSS URL（複数可）                  |
-| Gemini API キー      | Google AI Studio で発行した API キー               |
-| Gemini モデル        | 使用するモデル（デフォルト: `gemini-1.5-flash`）    |
-| 過去何日分を取得      | 実行時に遡る日数（デフォルト: 1日、週次なら 7 推奨）|
-| Slack Webhook URL   | Slack の Incoming Webhook URL                     |
-| タイムゾーン          | スケジュールのタイムゾーン（デフォルト: `Asia/Tokyo`）|
-| スケジュール          | 曜日（複数可）× 時刻のセット（複数パターン可）      |
-| 有効/無効            | チェックを外すと一時停止                            |
-
----
-
-## 環境変数
-
-`.env.example` を参考に `.env`（ローカル）または `/app/.env`（本番）を作成:
-
-| 変数名               | デフォルト | 説明                                        |
-|--------------------|-----------|---------------------------------------------|
-| `ADMIN_USERNAME`   | （空）    | HTTP Basic Auth ユーザー名（空なら認証なし） |
-| `ADMIN_PASSWORD`   | （空）    | HTTP Basic Auth パスワード                  |
-| `CORS_ORIGINS`     | `*`       | 許可する CORS オリジン（本番はドメインを指定）|
-| `GITHUB_REPOSITORY`| （空）    | `owner/repo` 形式（docker-compose で使用）  |
-| `IMAGE_TAG`        | `latest`  | デプロイする Docker イメージタグ             |
-
----
-
-## ディレクトリ構成
-
-```
-my_slack_news/
-├── backend/               # Python FastAPI バックエンド
-│   ├── app/
-│   │   ├── main.py        # エントリポイント + APScheduler 起動
-│   │   ├── models.py      # Pydantic モデル
-│   │   ├── config.py      # 設定（環境変数）
-│   │   ├── dependencies.py   # HTTP Basic Auth
-│   │   ├── routers/       # API ルーター
-│   │   │   ├── bots.py    # Bot CRUD + 実行
-│   │   │   └── logs.py    # 実行ログ取得
-│   │   ├── services/      # ビジネスロジック
-│   │   │   ├── news_fetcher.py      # RSS 取得 + キーワードフィルタ
-│   │   │   ├── gemini_summarizer.py # Gemini API 要約
-│   │   │   ├── slack_poster.py      # Slack Webhook 投稿
-│   │   │   ├── bot_runner.py        # Bot 実行オーケストレーター
-│   │   │   └── scheduler.py         # APScheduler 管理
-│   │   └── storage/
-│   │       └── yaml_store.py        # YAML ファイル CRUD（filelock）
-│   ├── data/              # YAML データ（Docker ボリュームでマウント）
-│   ├── requirements.txt
-│   └── Dockerfile
-├── frontend/              # React + TypeScript + Vite
-│   ├── src/
-│   │   ├── App.tsx            # ルーティング
-│   │   ├── api/client.ts      # fetch ラッパー
-│   │   ├── types/bot.ts       # 型定義
-│   │   └── components/
-│   │       ├── BotListPage.tsx   # Bot 一覧
-│   │       ├── BotFormPage.tsx   # Bot 作成・編集
-│   │       └── LogsPage.tsx      # 実行ログ一覧
-│   ├── package.json
-│   ├── vite.config.ts     # /api プロキシ設定（開発時）
-│   └── Dockerfile
-├── nginx/
-│   └── nginx.conf         # Compute Engine 用リバースプロキシ設定
-├── terraform/             # GCP インフラ定義
-│   ├── main.tf            # Compute Engine + 静的 IP + ファイアウォール
-│   ├── variables.tf
-│   └── outputs.tf
-├── .github/workflows/
-│   └── deploy.yml         # Build → Push (GHCR) → SSH デプロイ
-├── docker-compose.yml     # ローカル / 本番コンテナ定義
-└── .env.example           # 環境変数テンプレート
-```
+[MIT](LICENSE)。フォントの[Barlow](https://github.com/jpt/barlow)は[SIL Open Font License](dashboard/fonts/OFL.txt)です。
