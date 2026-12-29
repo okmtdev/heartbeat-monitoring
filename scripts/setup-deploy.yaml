@@ -1,0 +1,191 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: GitHub Actions から heartbeat-monitoring をデプロイするための準備（状態の置き場と、GitHub に渡す権限）
+
+Parameters:
+  Repository:
+    Type: String
+    Description: デプロイ元の GitHub リポジトリ（owner/name）
+    AllowedPattern: "[A-Za-z0-9-]+/[A-Za-z0-9._-]+"
+  CreateOidcProvider:
+    Type: String
+    Description: GitHub の ID プロバイダーを作るか。アカウントに 1 つしか作れないため、すでにあれば false
+    AllowedValues: ["true", "false"]
+    Default: "true"
+
+Conditions:
+  CreateOidcProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  # Terraform の状態ファイルの置き場。Slack の URL などを含むため、公開せず、履歴も残す
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "heartbeat-tfstate-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: delete-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub "${StateBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  GitHub:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  # 名前を heartbeat- で始めないのは、このロールが自分自身の権限を書き換えられないようにするため
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-heartbeat-deploy
+      Description: !Sub "Deploy from ${Repository} (main branch only)"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+              StringLike:
+                # 2026年7月15日より後に作ったり改名したりしたリポジトリでは、名前の後に @番号 が付く
+                "token.actions.githubusercontent.com:sub":
+                  - !Sub "repo:${Repository}:ref:refs/heads/main"
+                  - !Sub
+                    - "repo:${Owner}@*/${Name}@*:ref:refs/heads/main"
+                    - Owner: !Select [0, !Split ["/", !Ref Repository]]
+                      Name: !Select [1, !Split ["/", !Ref Repository]]
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListState
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StateBucket.Arn
+              - Sid: ReadAndWriteState
+                Effect: Allow
+                Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+                Resource: !Sub "${StateBucket.Arn}/terraform.tfstate*"
+
+              # 名前で絞れるもの
+              - Sid: NamedResources
+                Effect: Allow
+                Action: ["s3:*", "dynamodb:*", "lambda:*", "sqs:*"]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::heartbeat-dashboard-*"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:*:${AWS::AccountId}:table/heartbeat-*"
+                  - !Sub "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:heartbeat-*"
+                  - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:heartbeat-*"
+              - Sid: Parameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:AddTagsToResource
+                  - ssm:RemoveTagsFromResource
+                  - ssm:ListTagsForResource
+                Resource: !Sub "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/heartbeat/*"
+              - Sid: Roles
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:ListRoleTags
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListInstanceProfilesForRole
+                  - iam:GetRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/heartbeat-*"
+              - Sid: PassRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/heartbeat-*"
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": [lambda.amazonaws.com, scheduler.amazonaws.com]
+              # API Gateway は、アカウントで初めて使われるときに自分用のロールを作る
+              - Sid: ApiGatewayServiceRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/ops.apigateway.amazonaws.com/*"
+                Condition:
+                  StringEquals:
+                    "iam:AWSServiceName": ops.apigateway.amazonaws.com
+
+              # ID が自動で決まるなど、名前では絞れないもの
+              - Sid: OtherServices
+                Effect: Allow
+                Action:
+                  - apigateway:*
+                  - cloudfront:*
+                  - cloudwatch:*
+                  - cognito-idp:*
+                  - iot:*
+                  - logs:*
+                  - scheduler:*
+                  - sns:*
+                  - ssm:DescribeParameters
+                  - lambda:CreateEventSourceMapping
+                  - lambda:DeleteEventSourceMapping
+                  - lambda:GetEventSourceMapping
+                  - lambda:ListEventSourceMappings
+                  - lambda:UpdateEventSourceMapping
+                  - lambda:ListTags
+                  - lambda:TagResource
+                  - lambda:UntagResource
+                Resource: "*"
+
+Outputs:
+  RoleArn:
+    Description: GitHub のシークレット AWS_ROLE_ARN に設定する値
+    Value: !GetAtt DeployRole.Arn
+  StateBucket:
+    Description: Terraform の状態ファイルの置き場
+    Value: !Ref StateBucket

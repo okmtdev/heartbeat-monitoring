@@ -1,6 +1,6 @@
 # heartbeat-monitoring
 
-IoTデバイスが動いているかを見張り、応答がなくなったらSlackやWebhookに知らせるサービスです。自分のAWSアカウントに、Terraformで一度にデプロイできます。
+IoTデバイスが動いているかを見張り、応答がなくなったらSlackやWebhookに知らせるサービスです。自分のAWSアカウントに、Terraformで一度にデプロイできます。GitHub Actionsからの自動デプロイにも対応しています。
 
 ![タイル表示のダッシュボード](docs/tiles.png)
 
@@ -44,36 +44,72 @@ flowchart LR
   api -. 送信間隔の変更 .-> iot
 ```
 
-常に動いているサーバーはありません。Lambdaは追加のライブラリを使わず、画面もビルドが要らないため、デプロイに必要なのはTerraformだけです。
+常に動いているサーバーはありません。Lambdaは追加のライブラリを使わず、画面もビルドが要りません。
 
 ## はじめかた
 
 ### 1. 用意するもの
 
-- AWSアカウントと、リソースを作れる権限のある認証情報
-- [Terraform](https://developer.hashicorp.com/terraform/install) 1.9以上
-- [AWS CLI](https://aws.amazon.com/cli/)（デバイスの登録に使います）
+- AWSアカウント
 - Slackに通知する場合は、[Incoming Webhook](https://api.slack.com/messaging/webhooks)のURL
 
-AWS CLIでログインできているかを確かめます。
+### 2. デプロイする
+
+方法は2つあります。迷ったら、手元に何も入れなくてよい方法Aがおすすめです。
+
+| | 方法A: GitHub Actionsから | 方法B: 手元から |
+|---|---|---|
+| 必要なもの | ブラウザだけ | Terraform 1.11以上とAWS CLI |
+| 更新のしかた | `main`に入ると自動でデプロイ | そのつど`terraform apply` |
+| Terraformの状態ファイル | 自分のAWSアカウントのS3 | 手元のPC |
+
+#### 方法A: GitHub Actionsから自動でデプロイする
+
+このリポジトリをフォークして使う場合は、先にフォーク先の**Actions**タブを開いて有効にしてください。
+
+**① AWS側の準備（1回だけ）**
+
+AWSの管理画面で[CloudShell](https://console.aws.amazon.com/cloudshell/)を開き、次を実行します。`<ユーザー名>`は自分のGitHubのものに変えてください。
 
 ```bash
-aws sts get-caller-identity
-```
-
-### 2. 設定を書く
-
-```bash
-git clone https://github.com/okmtdev/heartbeat-monitoring.git
+git clone https://github.com/<ユーザー名>/heartbeat-monitoring.git && cd heartbeat-monitoring
 ```
 
 ```bash
-cd heartbeat-monitoring && cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+./scripts/setup-deploy.sh <ユーザー名>/heartbeat-monitoring
 ```
 
-`terraform/terraform.tfvars`を開き、ログインする人のメールアドレスとSlackのURLを書き換えます。
+状態ファイルの置き場（S3）と、GitHubに渡す権限（IAMロール）ができます。東京以外のリージョンを使うときは、先に`export HEARTBEAT_REGION=us-west-2`のように指定します。
 
-### 3. デプロイする
+**② GitHubに3つの値を設定する**
+
+リポジトリの**Settings → Secrets and variables → Actions**で設定します。
+
+| 種類 | 名前 | 値 |
+|---|---|---|
+| Secrets | `AWS_ROLE_ARN` | ①の最後に表示された値 |
+| Secrets | `TERRAFORM_TFVARS` | [`terraform.tfvars.example`](terraform/terraform.tfvars.example)を書き換えたもの。ファイルの中身をそのまま貼り付けます |
+| Variables | `HEARTBEAT_REGION` | `ap-northeast-1`など。これを設定すると自動デプロイが有効になります |
+
+**③ デプロイする**
+
+**Actions → CI → Run workflow**を押します。テストが通るとデプロイが始まります。次からは、`main`に変更が入るたびに自動で行われます。
+
+AWSの鍵はGitHubに保存しません。実行のたびに、`main`ブランチからだけ使える短時間の権限を受け取ります（OIDC）。
+
+#### 方法B: 手元からデプロイする
+
+[Terraform](https://developer.hashicorp.com/terraform/install)と[AWS CLI](https://aws.amazon.com/cli/)を入れ、AWSにログインしておきます。
+
+```bash
+git clone https://github.com/okmtdev/heartbeat-monitoring.git && cd heartbeat-monitoring
+```
+
+```bash
+cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+```
+
+`terraform/terraform.tfvars`を開き、メールアドレスとSlackのURLを書き換えます。
 
 ```bash
 terraform -chdir=terraform init
@@ -83,14 +119,20 @@ terraform -chdir=terraform init
 terraform -chdir=terraform apply
 ```
 
-CloudFrontの作成があるため、数分かかります。終わると`dashboard_url`が表示されます。
+`terraform/`にできる`terraform.tfstate`は、何を作ったかの記録です。なくすと更新も削除もできなくなるため、消さないでください。
 
-メールが2通届きます。
+後から方法Aに切り替えるときは、①を済ませてから、同じPCで一度だけ`./scripts/deploy.sh`を実行してください。手元の状態ファイルをS3に移します。
 
-- **仮パスワード**: `dashboard_url`を開いてログインし、新しいパスワードを決めます
+### 3. ログインする
+
+CloudFrontの作成があるため、デプロイには数分かかります。終わるとメールが2通届きます。
+
+- **ログインの案内**: ダッシュボードのURLと仮パスワードが書かれています。最初のログインで新しいパスワードを決めます
 - **AWS Notificationsの確認**: `alarm_email`を設定した場合に届きます。「Confirm subscription」を押すまで、監視が止まったときのメールは届きません
 
 ### 4. デバイスを登録する
+
+AWS CLIが使える場所で実行します。方法Aで使ったCloudShellでも構いません。
 
 ```bash
 ./scripts/device.sh add greenhouse-01 --interval 3600 --name "第1ハウス 温湿度計" --place 農場
@@ -98,9 +140,11 @@ CloudFrontの作成があるため、数分かかります。終わると`dashbo
 
 証明書と秘密鍵が`devices/greenhouse-01/`にできます。このフォルダの中身をデバイスに入れてください。秘密鍵は再発行できず、コミットもされません。
 
+CloudShellで登録したときは、`zip -r greenhouse-01.zip devices/greenhouse-01`でまとめ、右上の**Actions → Download file**から取り出せます。取り出したら、CloudShellに残ったファイルは消してください。
+
 ### 5. heartbeatを送る
 
-まず手元のPCをデバイスに見立てて試せます。
+まずPCをデバイスに見立てて試せます。
 
 ```bash
 pip install paho-mqtt
@@ -188,7 +232,7 @@ TCP/IPのヘッダーを含めて、手元のMQTTブローカーとの通信を�
 
 ## 設定
 
-`terraform/terraform.tfvars`に書きます。変えたら`terraform apply`をもう一度実行してください。
+方法Aではシークレットの`TERRAFORM_TFVARS`に、方法Bでは`terraform/terraform.tfvars`に書きます。変えたら、もう一度デプロイしてください。
 
 | 変数 | 既定値 | 内容 |
 |---|---|---|
@@ -204,8 +248,8 @@ TCP/IPのヘッダーを含めて、手元のMQTTブローカーとの通信を�
 | `default_interval_sec` | `3600` | 送信間隔の既定値（秒） |
 | `default_miss_count` | `2` | 何回届かなければ異常とみなすかの既定値 |
 | `event_retention_days` | `90` | 履歴を残す日数（31以上） |
-| `region` | `"ap-northeast-1"` | デプロイ先のリージョン |
-| `name` | `"heartbeat"` | リソース名の先頭に付ける文字列 |
+| `region` | `"ap-northeast-1"` | デプロイ先のリージョン。方法Aでは代わりに変数`HEARTBEAT_REGION`で指定します |
+| `name` | `"heartbeat"` | リソース名の先頭に付ける文字列。方法Aでは変えられません |
 
 送信間隔や異常の条件は、登録した後に画面からデバイスごとに変えられます。
 
@@ -263,15 +307,31 @@ hmac.compare_digest(f"sha256={expected}", headers["X-Heartbeat-Signature"])
 - デバイスごとに別の証明書を発行します。1台の秘密鍵が漏れても、ほかのデバイスになりすますことはできません
 - ダッシュボードに自分で利用登録することはできません。`dashboard_users`に書いた人だけが使えます
 - ログインした人は全員、すべてのデバイスの設定を変えられます。閲覧だけの権限はありません
-- **Terraformの状態ファイル（`terraform.tfstate`）には、SlackのURLなどがそのまま入ります。** 共有するときは、暗号化したS3バックエンドなど、見られる人を限った場所に置いてください
+- **Terraformの状態ファイルには、SlackのURLなどがそのまま入ります。** 方法Aでは、暗号化した非公開のS3に置きます。方法Bでは手元の`terraform.tfstate`にあるため、人に渡さないでください
+- 方法Aを使うと、**`main`に書き込める人は、AWS上のこのサービスを自由に変えられます。** IAMロールの権限も書き換えられるため、書き込み権限は信頼できる人だけに渡してください
+- 公開リポジトリでは、GitHub Actionsのログを誰でも見られます。メールアドレス・通知先のURL・AWSアカウントIDは伏せ字にし、変更の詳しい中身は出しません
 
 ## 削除する
 
 先に、登録したデバイスを`./scripts/device.sh remove`ですべて削除します。デバイスの証明書はTerraformの管理外にあり、残っているとポリシーを削除できません。
 
+方法Bでデプロイした場合:
+
 ```bash
 terraform -chdir=terraform destroy
 ```
+
+方法Aでデプロイした場合は、手元にTerraformとAWS CLIを入れ、`TERRAFORM_TFVARS`と同じ内容の`terraform/terraform.tfvars`を置いてから実行します。先にGitHubの変数`HEARTBEAT_REGION`を消すと、自動デプロイで作り直されるのを防げます。
+
+```bash
+./scripts/deploy.sh destroy
+```
+
+```bash
+aws cloudformation delete-stack --stack-name heartbeat-deploy-setup --region ap-northeast-1
+```
+
+状態ファイルを置いたS3バケット（`heartbeat-tfstate-`で始まるもの）だけは、誤って消えないように残ります。不要なら管理画面から削除してください。
 
 履歴を含め、すべてのデータが消えます。
 
@@ -307,7 +367,7 @@ python dev/local.py
 | `backend/` | Lambda（Python）。判定のルールは`heartbeat/model.py`にまとまっています |
 | `dashboard/` | 画面（HTMLとJavaScript、ビルド不要） |
 | `terraform/` | AWSの構成 |
-| `scripts/` | デバイスの登録 |
+| `scripts/` | デバイスの登録と、自動デプロイ |
 | `examples/` | デバイス側のサンプル |
 
 ## ライセンス
