@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# デバイスを 1 台ずつ登録・削除する。必要なのは AWS CLI と、terraform apply を済ませた環境だけ。
+# デバイスを 1 台ずつ登録・削除する。必要なのは AWS CLI だけ。
 set -euo pipefail
 
 usage() {
@@ -11,6 +11,8 @@ usage() {
 
 add は証明書と秘密鍵を発行し、devices/<デバイスID>/ に置きます。デバイスIDには英数字と - _ が使えます。
 例: scripts/device.sh add greenhouse-01 --interval 3600 --name "第1ハウス 温湿度計" --place 農場
+
+デプロイ先が東京リージョン以外のときは、環境変数 HEARTBEAT_REGION にリージョンを指定してください。
 TEXT
 }
 
@@ -24,14 +26,16 @@ export AWS_PAGER=""
 
 load_settings() {
   command -v aws >/dev/null || fail "AWS CLI が見つかりません。https://aws.amazon.com/cli/ から入れてください。"
-  local settings
-  settings=$(terraform -chdir="$ROOT/terraform" output -raw device_script_env 2>/dev/null) || settings=""
-  [[ $settings == *IOT_ENDPOINT=* ]] || fail "Terraform の出力を読めません。先に terraform/ で terraform apply を実行してください。"
-  local key value
+  export AWS_REGION=${HEARTBEAT_REGION:-ap-northeast-1}
+  export AWS_DEFAULT_REGION=$AWS_REGION
+  local settings key value
+  settings=$(aws ssm get-parameter --name "/${HEARTBEAT_NAME:-heartbeat}/device-script" --query Parameter.Value --output text 2>&1) || {
+    [[ $settings != *ParameterNotFound* ]] || fail "$AWS_REGION に監視サービスが見つかりません。先にデプロイしてください。別のリージョンにあるときは、環境変数 HEARTBEAT_REGION で指定します。"
+    fail "AWS から設定を読めませんでした。$settings"
+  }
   while IFS='=' read -r key value; do
     case $key in
-      REGION) export AWS_REGION=$value AWS_DEFAULT_REGION=$value ;;
-      IOT_ENDPOINT | IOT_POLICY | DEVICES_TABLE | DEFAULT_INTERVAL_SEC | DEFAULT_MISS_COUNT) printf -v "$key" '%s' "$value" ;;
+      IOT_ENDPOINT | IOT_POLICY | DEVICES_TABLE | DEFAULT_INTERVAL_SEC | DEFAULT_MISS_COUNT | DASHBOARD_URL) printf -v "$key" '%s' "$value" ;;
     esac
   done <<<"$settings"
 }
@@ -137,6 +141,8 @@ $id を登録しました。接続に必要なものは devices/$id/ にあり�
 手元で試すには:
   pip install paho-mqtt
   python examples/python/heartbeat.py devices/$id
+
+ダッシュボード: $DASHBOARD_URL
 TEXT
 }
 
@@ -184,6 +190,7 @@ list() {
   load_settings
   aws dynamodb scan --table-name "$DEVICES_TABLE" --output table \
     --query 'sort_by(Items, &device_id.S)[].{"1_ID": device_id.S, "2_状態": status.S, "3_名前": name.S, "4_場所": place.S, "5_間隔(秒)": interval_sec.N}'
+  echo "ダッシュボード: $DASHBOARD_URL"
 }
 
 command=${1:-}

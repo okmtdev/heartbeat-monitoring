@@ -1,5 +1,5 @@
-# このファイルを terraform.tfvars にコピーして書き換えてください。
-# terraform.tfvars は .gitignore に入っているため、コミットされません。
+# 手元からデプロイするとき: terraform.tfvars にコピーして書き換えます（コミットはされません）。
+# GitHub Actions からデプロイするとき: 書き換えた中身を、シークレット TERRAFORM_TFVARS に貼り付けます。
 
 # ダッシュボードにログインする人。仮パスワードがメールで届きます
 dashboard_users = ["you@example.com"]
@@ -12,7 +12,7 @@ slack_webhook_url = "https://hooks.slack.com/services/XXX/YYY/ZZZ"
 # 監視の仕組み自体が止まったときの連絡先
 alarm_email = "you@example.com"
 
-# region             = "ap-northeast-1"
+# region             = "ap-northeast-1" # GitHub Actions では変数 HEARTBEAT_REGION が優先されます
 # daily_summary_time = "9:00" # 空にすると毎日のまとめを送りません
 # remind_after_hours = 6      # 0 にすると再通知しません
 # require_mfa        = true   # ログインに認証アプリを必須にします

@@ -65,3 +65,17 @@ resource "aws_lambda_permission" "iot" {
   source_arn     = aws_iot_topic_rule.ingest[each.key].arn
   source_account = local.account
 }
+
+# scripts/device.sh が使う値。Terraform を実行した場所に関係なく、AWS CLI だけで読めるようにする
+resource "aws_ssm_parameter" "device_script" {
+  name  = "/${var.name}/device-script"
+  type  = "String"
+  value = <<-EOT
+    IOT_ENDPOINT=${data.aws_iot_endpoint.data.endpoint_address}
+    IOT_POLICY=${aws_iot_policy.device.name}
+    DEVICES_TABLE=${aws_dynamodb_table.devices.name}
+    DEFAULT_INTERVAL_SEC=${var.default_interval_sec}
+    DEFAULT_MISS_COUNT=${var.default_miss_count}
+    DASHBOARD_URL=${local.dashboard_url}
+  EOT
+}
