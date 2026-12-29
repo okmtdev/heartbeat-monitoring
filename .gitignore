@@ -1,0 +1,17 @@
+# Terraform。状態ファイルには Slack の URL などが含まれる
+terraform/.terraform/
+terraform/.build/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
+
+# デバイスの証明書と秘密鍵
+/devices/
+
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+node_modules/
+.DS_Store

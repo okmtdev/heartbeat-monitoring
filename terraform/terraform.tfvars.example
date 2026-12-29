@@ -1,0 +1,18 @@
+# このファイルを terraform.tfvars にコピーして書き換えてください。
+# terraform.tfvars は .gitignore に入っているため、コミットされません。
+
+# ダッシュボードにログインする人。仮パスワードがメールで届きます
+dashboard_users = ["you@example.com"]
+
+# 通知先。使わないものは行ごと消してください
+slack_webhook_url = "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+# webhook_url    = "https://example.com/heartbeat"
+# webhook_secret = "署名に使う長い文字列"
+
+# 監視の仕組み自体が止まったときの連絡先
+alarm_email = "you@example.com"
+
+# region             = "ap-northeast-1"
+# daily_summary_time = "9:00" # 空にすると毎日のまとめを送りません
+# remind_after_hours = 6      # 0 にすると再通知しません
+# require_mfa        = true   # ログインに認証アプリを必須にします
